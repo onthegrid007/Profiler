@@ -1,157 +1,291 @@
 /*
 *   BSD 3-Clause License, see file labled 'LICENSE' for the full License.
-*   Copyright (c) 2025, Peter Ferranti
+*   Copyright (c) 2026, Peter Ferranti
 *   All rights reserved.
 */
 
 #ifndef PROFILER_HPP_
 #define PROFILER_HPP_
 
-#include "vendor/ThreadPool/threadpool.hpp"
-#include "vendor/ThreadPool/vendor/Semaphore/semaphore.hpp"
-#include "vendor/ThreadPool/vendor/Semaphore/vendor/Singleton/nonmoveable.h"
 #include "vendor/ThreadPool/vendor/ADVClock/advclock.hpp"
+#include "vendor/PlatformDetection/PlatformDetection.h"
+
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
 #include <fstream>
+#include <iomanip>
+#include <locale>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+
+#if defined(_BUILD_PLATFORM_WINDOWS)
+    #ifndef WIN32_LEAN_AND_MEAN
+        #define WIN32_LEAN_AND_MEAN
+    #endif
+    #ifndef NOMINMAX
+        #define NOMINMAX
+    #endif
+    #include <windows.h>
+#elif defined(_BUILD_PLATFORM_LINUX)
+    #include <sys/syscall.h>
+    #include <unistd.h>
+#else
+    #error Unsupported profiler platform
+#endif
 
 namespace Profiler {
-    class Session : public NonCopyable, public NonMovable {
+    class Session {
         public:
         typedef std::lock_guard<std::mutex> Lock;
+
         struct Result {
             std::string Name;
-            PlatformThread::IDType ID;
+            std::uint64_t ID;
             std::chrono::nanoseconds Start;
             std::chrono::nanoseconds Elapsed;
         };
-        
-        inline static std::unordered_map<std::string, Session*> _Sessions{};
-        inline static std::mutex _SMTX{};
-        
-        static const bool SessionExists(const std::string SessionName) {
-            return ((_Sessions.find(SessionName) != _Sessions.end()));
-        }
-        
-        static Session& BeginSession(const std::string SessionName) {
+
+        static bool SessionExists(const std::string& SessionName) {
             Lock lock(_SMTX);
-            if(SessionExists(SessionName))
-                return *(_Sessions[SessionName]);
-            return *(_Sessions[SessionName] = std::move(new Session(SessionName)));
+            return _Sessions.contains(SessionName);
         }
-        
-        static Session& BeginSession(const std::string SessionName, const std::string FilePath) {
+
+        static Session& BeginSession(const std::string& SessionName) {
+            return BeginSession(SessionName, SessionName + ".profile");
+        }
+
+        static Session& BeginSession(const std::string& SessionName, const std::string& FilePath) {
             Lock lock(_SMTX);
-            if(SessionExists(SessionName))
-                return *(_Sessions[SessionName]);
-            return *(_Sessions[SessionName] = std::move(new Session(SessionName, FilePath)));
+            const auto self{_Sessions.find(SessionName)};
+            if(self != _Sessions.end())
+                return *self->second;
+            return *(_Sessions[SessionName] = std::shared_ptr<Session>(new Session(SessionName, FilePath)));
         }
-        
-        static Session& GetSession(const std::string SessionName) {
+
+        static Session& GetSession(const std::string& SessionName) {
             return BeginSession(SessionName);
         }
-        
-        static void SaveResult(const std::string SessionName, const Session::Result&& Result) {
-            Session& self{GetSession(SessionName)};
-            if(self.m_isRunning) {
-                Lock lock(self.m_mtx);
-                self.m_pendingResults.emplace_back(std::move(Result));
-                self.m_sem.inc();
+
+        static void SaveResult(const std::string& SessionName, Result R) {
+            Lock lock(_SMTX);
+            const auto self{_Sessions.find(SessionName)};
+            if(self == _Sessions.end()) return;
+
+            auto& state{*self->second->m_state};
+            Lock stateLock(state.m_mtx);
+
+            if(state.m_isRunning) {
+                state.m_pendingResults.emplace_back(std::move(R));
+                state.m_cv.notify_one();
             }
         }
-        
-        static void EndSession(const std::string SessionName) {
+
+        static void EndSession(const std::string& SessionName) {
             Lock lock(_SMTX);
-            if(!SessionExists(SessionName)) return;
-            const auto self{_Sessions.find(SessionName)};
-            self->second->~Session();
-            _Sessions.erase(self);
+            _Sessions.erase(SessionName);
         }
-        
+
+        static void EndAllSessions() {
+            Lock lock(_SMTX);
+            _Sessions.clear();
+        }
+
+        bool HasFailed() const {
+            Lock lock(m_state->m_mtx);
+            return m_state->m_hasFailed;
+        }
+
+        private:
+        struct State {
+            const ADVClock::TimePoint m_begin{ADVClock::now()};
+            bool m_isRunning{true};
+            bool m_isComplete{false};
+            bool m_hasFailed{false};
+            std::mutex m_mtx{};
+            std::condition_variable m_cv{};
+            std::deque<Result> m_pendingResults{};
+        };
+
+        inline static std::mutex _SMTX{};
+        inline static std::unordered_map<std::string, std::shared_ptr<Session>> _Sessions{};
+
+        const std::string m_name;
+        const std::string m_filePath;
+        std::shared_ptr<State> m_state;
+
+        static void Internal(const std::shared_ptr<State>& state, std::ofstream S) noexcept {
+            bool failed{false};
+
+            try {
+                S.exceptions(std::ios::badbit | std::ios::failbit);
+                S.imbue(std::locale::classic());
+                S << std::setprecision(8) << std::fixed
+                  << "{\"otherData\":{},\"traceEvents\":[{}";
+                S.flush();
+
+                std::deque<Result> results{};
+
+                while(true) {
+                    {
+                        std::unique_lock lock(state->m_mtx);
+                        state->m_cv.wait(lock, [&]() {
+                            return !state->m_isRunning || !state->m_pendingResults.empty();
+                        });
+
+                        if(!state->m_isRunning && state->m_pendingResults.empty())
+                            break;
+
+                        results.swap(state->m_pendingResults);
+                    }
+
+                    for(const auto& R : results) {
+                        S << ",{"
+                          << "\"cat\":\"function\","
+                          << "\"dur\":" << ADVClock::elapsedRuntimeCast<double>(R.Elapsed, ADVClock::Precision::MicroS) << ','
+                          << "\"name\":\"";
+
+                        for(const unsigned char c : R.Name) {
+                            switch(c) {
+                                case '"':  S << "\\\""; break;
+                                case '\\': S << "\\\\"; break;
+                                case '\b': S << "\\b";  break;
+                                case '\f': S << "\\f";  break;
+                                case '\n': S << "\\n";  break;
+                                case '\r': S << "\\r";  break;
+                                case '\t': S << "\\t";  break;
+                                default:
+                                    if(c < 0x20) {
+                                        constexpr char hex[]{"0123456789abcdef"};
+                                        S << "\\u00" << hex[c >> 4] << hex[c & 0x0F];
+                                    }
+                                    else {
+                                        S << static_cast<char>(c);
+                                    }
+                                    break;
+                            }
+                        }
+
+                        S << "\","
+                          << "\"ph\":\"X\","
+                          << "\"pid\":0,"
+                          << "\"tid\":" << R.ID << ','
+                          << "\"ts\":" << ADVClock::elapsedRuntimeCast<double>(R.Start, ADVClock::Precision::MicroS)
+                          << "}";
+                    }
+
+                    results.clear();
+                    S.flush();
+                }
+
+                S << "]}";
+                S.flush();
+                S.close();
+            }
+            catch(...) {
+                failed = true;
+            }
+
+            {
+                Lock lock(state->m_mtx);
+                state->m_hasFailed = failed;
+                state->m_isRunning = false;
+                state->m_isComplete = true;
+                state->m_pendingResults.clear();
+            }
+
+            state->m_cv.notify_all();
+        }
+
+        Session(const std::string& Name, const std::string& FilePath) :
+            m_name(Name),
+            m_filePath(FilePath),
+            m_state(std::make_shared<State>()) {
+
+            std::ofstream S(m_filePath);
+
+            if(!S.is_open())
+                throw std::runtime_error("Could not open profiler output: " + m_filePath);
+
+            std::thread([state = m_state, S = std::move(S)]() mutable {
+                Internal(state, std::move(S));
+            }).detach();
+        }
+
+        public:
+        Session(const Session&) = delete;
+        Session& operator=(const Session&) = delete;
+        Session(Session&&) = delete;
+        Session& operator=(Session&&) = delete;
+
+        ~Session() {
+            std::unique_lock lock(m_state->m_mtx);
+            m_state->m_isRunning = false;
+            m_state->m_cv.notify_all();
+
+            m_state->m_cv.wait(lock, [&]() {
+                return m_state->m_isComplete;
+            });
+        }
+
         class ProfileScope {
             private:
-            const std::string m_sessionName;
+            std::shared_ptr<State> m_state;
             Result m_result;
-            
+
             public:
-            ProfileScope(const std::string SessionName, const std::string Name) :
-                m_sessionName(SessionName),
-                m_result{Name, PlatformThread::ID(), GetSession(SessionName).m_timer.nowDur(), {}} {}
-            
-            ~ProfileScope() {
-                const auto speed{GetSession(m_sessionName).m_timer.nowDur()};
-                m_result.Elapsed = speed - m_result.Start;
-                SaveResult(m_sessionName, std::move(m_result));
+            ProfileScope(const std::string& SessionName, const std::string& Name) {
+                {
+                    Lock lock(_SMTX);
+                    auto& self{_Sessions[SessionName]};
+
+                    if(!self)
+                        self = std::shared_ptr<Session>(new Session(SessionName, SessionName + ".profile"));
+
+                    m_state = self->m_state;
+                }
+
+                m_result.Name = Name;
+
+                #if defined(_BUILD_PLATFORM_WINDOWS)
+                    m_result.ID = static_cast<std::uint64_t>(GetCurrentThreadId());
+                #elif defined(_BUILD_PLATFORM_LINUX)
+                    m_result.ID = static_cast<std::uint64_t>(syscall(SYS_gettid));
+                #endif
+
+                m_result.Start = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    ADVClock::now() - m_state->m_begin
+                );
+            }
+
+            ProfileScope(const ProfileScope&) = delete;
+            ProfileScope& operator=(const ProfileScope&) = delete;
+            ProfileScope(ProfileScope&&) = delete;
+            ProfileScope& operator=(ProfileScope&&) = delete;
+
+            ~ProfileScope() noexcept {
+                try {
+                    m_result.Elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        ADVClock::now() - m_state->m_begin
+                    ) - m_result.Start;
+
+                    Lock lock(m_state->m_mtx);
+
+                    if(m_state->m_isRunning) {
+                        m_state->m_pendingResults.emplace_back(std::move(m_result));
+                        m_state->m_cv.notify_one();
+                    }
+                }
+                catch(...) {}
             }
         };
-        
-        private:
-        ADVClock m_timer;
-        const std::string m_name;
-        bool m_isRunning;
-        const std::string m_filePath;
-        BasicSemaphore m_sem;
-        std::mutex m_mtx;
-        PlatformThread* m_thread;
-        std::deque<Result> m_pendingResults;
-        friend class ProfileScope;
-        
-        void Internal() {
-            Result R{};
-            std::ofstream S(m_filePath);
-            if(!(S.is_open())) throw std::runtime_error("Could not open profiler output!");
-            S.clear();
-            S << std::setprecision(8) << std::fixed << "{\"otherData\": {},\"traceEvents\":[{}";
-		    S.flush();
-            while(m_isRunning) {
-                m_sem.waitFor([&, this](const std::uint64_t cVal, const std::uint64_t CInitVal){
-                    return (cVal != CInitVal) || (!m_isRunning);
-                });
-                Lock lock(m_mtx);
-                while(m_pendingResults.size() > 0) {
-                    R = std::move(m_pendingResults[0]);
-                    m_pendingResults.pop_front();
-                    S <<
-                    ",{" <<
-                    "\"cat\":\"function\"," <<
-                    "\"dur\":" << ADVClock::elapsedRuntimeCast<double>(R.Elapsed, ADVClock::Precision::MicroS) << ',' <<
-                    "\"name\":\"" << R.Name << "\"," <<
-                    "\"ph\":\"X\"," <<
-                    "\"pid\":0," <<
-                    "\"tid\":" << R.ID << "," <<
-                    "\"ts\":" << ADVClock::elapsedRuntimeCast<double>(R.Start, ADVClock::Precision::MicroS) <<
-                    "}";
-                    S.flush();
-                    m_sem.dec();
-                }
-            }
-            S << "]}";
-            S.flush();
-            S.close();
-        }
-        
-        Session(const std::string Name) :
-            m_name(Name),
-            m_isRunning(true),
-            m_filePath(Name + ".profile"),
-            m_sem(0),
-            m_thread(new PlatformThread([this](){ return this->Internal(); })) {}
-        
-        Session(const std::string Name, const std::string FilePath) :
-            m_name(Name),
-            m_isRunning(true),
-            m_filePath(FilePath),
-            m_sem(0),
-            m_thread(new PlatformThread([this](){ return this->Internal(); })) {}
-        
-        ~Session() {
-            m_isRunning = false;
-            m_sem.spinAll();
-            if(m_thread) {
-                if(m_thread->joinable()) m_thread->join();
-                m_thread->~PlatformThread();
-                delete m_thread;
-                m_thread = 0;
-            }
-        }
     };
 }
+
 #endif

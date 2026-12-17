@@ -1,6 +1,14 @@
+# BSD 3-Clause License, see file labled 'LICENSE' for the full License.
+# Copyright (c) 2026, Peter Ferranti
+# All rights reserved.
+
 [submodule "vendor/portable-file-dialogs"]
 	path = vendor/portable-file-dialogs
 	url = https://github.com/samhocevar/portable-file-dialogs
 [submodule "vendor/ThreadPool"]
 	path = vendor/ThreadPool
 	url = https://github.com/onthegrid007/ThreadPool
+[submodule "vendor/PlatformDetection"]
+	path = vendor/PlatformDetection
+	url = https://github.com/onthegrid007/PlatformDetection
+	branch = main
